@@ -81,8 +81,8 @@ for each item is in [`md-kmec/README.md`](../md-kmec/README.md#status).
 - **Row rebuild.** A classic rebuild onto a spare reads each chunk from the
   survivors, decodes it once and writes it to the spare as one chunk-sized
   write, 16 rows at a time, instead of 4 KiB stripes.  On an idle array it
-  rebuilds at 1.04× stock md tuned to the same knobs on 0.7× its cores; under a
-  foreground read it serves 2.7× tuned stock's read while rebuilding at 0.74×
+  rebuilds at 1.04× stock md tuned to the same knobs on 0.15× its cores; under a
+  foreground read it serves 2.2× tuned stock's read while rebuilding at 0.84×
   its rate (see *Performance*).  How the rebuild shares a busy array is a
   choice: `rk_row_rebuild_workers` sets how many rows rebuild at once (16 by
   default; more rows buy rebuild rate with foreground IOPS where the drives have
@@ -96,8 +96,8 @@ for each item is in [`md-kmec/README.md`](../md-kmec/README.md#status).
   reconstructed across *every* survivor at once instead of funnelling into one
   replacement disk, and the array is never fully degraded while it happens.  At
   the same usable capacity as stock 8+2 on 10 of the 12 disks, a 12-disk
-  declustered pool rebuilds 1.65× faster than tuned stock when idle, and 1.03×
-  faster under a foreground read while serving 2.2× tuned stock's read.
+  declustered pool rebuilds 1.89× faster than tuned stock when idle, and 1.37×
+  faster under a foreground read while serving 1.7× tuned stock's read.
   Population is a raidkm-owned sync action (`rk_dcl_populate`, or automatic via
   `rk_dcl_auto=1`) with a crash-safe journaled progress mark, and supports
   **sequential multi-assignment** (up to `s` failed disks, resolved through
@@ -124,10 +124,10 @@ for each item is in [`md-kmec/README.md`](../md-kmec/README.md#status).
   dm-integrity stacking.  CRCs live in a reserved region at each member's tail
   (~0.1% of capacity) in self-checking pages, served through a bounded
   demand-paged cache; reads verify **inline in the bio completion**, including a
-  verified chunk-aligned read bypass.  In the 2026-11-13 run, turning them on
-  cost each layout at most 5% of its own throughput and rebuild rate, and the
-  declustered layout *with* checksums still clears tuned stock, which verifies
-  nothing, on every item (see *Performance*).
+  verified chunk-aligned read bypass.  In the 2026-11-28 run, turning them on
+  cost each layout at most 2% of its own throughput and idle rebuild rate, and
+  the declustered layout *with* checksums still clears tuned stock, which
+  verifies nothing, on every item (see *Performance*).
 - **Checksum-driven self-healing.** An integrity-flagged read becomes an
   *erasure*: the block is reconstructed from parity and rewritten, on both the
   read path and the m-way scrub, with mixed data+parity corruption healed in one
@@ -239,10 +239,12 @@ regions and raidkm's row and declustered resync were not reviewed against it.
 Worker groups are **auto-enabled** (total threads default to `nproc/2`, spread
 one group per NUMA node) and zero-copy full-stripe writes (`skip_copy`) default
 **on** — stock md ships both off.  On a healthy array, stock md with the same
-knobs set by hand keeps up with raidkm rotating.  raidkm's own gains are
-degraded reads, the foreground throughput it keeps while rebuilding, and —
-declustered — the rebuild rate (1.65× idle) and, from working the two drives
-the others leave idle, a healthy-array lead of up to 1.17× (see *Performance*).
+knobs set by hand keeps up with raidkm rotating on sequential I/O.  raidkm's
+own gains are random writes (`rk_batch_flush`, on by default on flash: 1.18×
+rotating), degraded reads, the foreground throughput it keeps while rebuilding,
+and — declustered — the rebuild rate (1.89× idle) and, from working the two
+drives the others leave idle, a healthy-array lead of up to 1.26× (see
+*Performance*).
 Tunables: `worker_thread_cnt` / `group_thread_cnt`, `stripe_cache_size`, and the
 `raidkm_csum_cache_pages` module parameter; the deployment checklist (pick `k`
 so `k × chunk` is a power of two, keep the filesystem journal off the array,
@@ -436,93 +438,73 @@ extra step.)
 
 ## Performance
 
-### Current release vs tuned stock (2026-11-13)
+### Current release vs tuned stock (2026-11-28)
 
 Stock md tuned by hand to raidkm's knobs (`group_thread_cnt=8`,
 `stripe_cache_size=1024`, `skip_copy=1`) against raidkm in both layouts, on the
 same 12 disks at **the same usable capacity**: stock 8+2 on 10 members with the
 other two left idle (the capacity a pair of hot spares would hold), raidkm
 rotating 8+2 likewise, and raidkm declustered 8+2 over all 12 with two
-distributed spare columns (so declustering works 12 drives where the others work
-10 — the point of a distributed spare).  The rebuild items fail the last member;
-the 10-member arms then wipe it and add it back, a full recovery onto a blank
-disk as onto a spare, and the declustered arm populates its spare columns.  GCP
-`n2-standard-32`, 12 × 16 GiB of local NVMe, Rocky 10 kernel `6.12.0-211.74.1`,
-md-kmec `8c9a6d3` at its shipping defaults, no `--checksum` (declustered
-population on the row engine and both preread guards were already on by default
-there; on the no-checksum data path the md-kmec pinned here adds fast
-decode, which on CPUs without GFNI speeds raidkm's degraded reads and
-declustered population and cuts its rotating rebuild CPU, and an ISA-L path for
-declustered groups of width 3 at m=2, which this 8+2 run does not use; this
-instance was a Cascade Lake without GFNI, so the pinned release should do
-better on the degraded-read items, use fewer rebuild cores and may rebuild
-declustered arrays faster), preconditioned to steady state, a discarded warm-up
-pass, 2 ABBA rounds, `tools/raidkm-ab-benchmark.sh
---arms=raid6@10+tuned,raidkm2@10,dcl2 --degraded --rebuild
---rebuild-load=seqread`.
+distributed spare columns (so declustering works 12 drives where the others
+work 10 — the point of a distributed spare).  The rebuild items fail the last
+member; the 10-member arms then wipe it and add it back, a full recovery onto a
+blank disk as onto a spare, and the declustered arm populates its spare
+columns.  GCP `n2-standard-32` (a Cascade Lake without GFNI), 12 × 16 GiB of
+local NVMe, Rocky 10 kernel `6.12.0-211.16.1.el10_2.0.1`, md-kmec `c0d4d76` at
+its shipping defaults — so with fast decode, and with `rk_batch_flush` on, as
+its auto default sets it on all-NVMe members — preconditioned to steady state,
+a discarded warm-up pass, 2 ABBA rounds.  One run of five arms gives this table
+and the `--checksum` one below: `tools/raidkm-ab-benchmark.sh
+--arms=raid6@10+tuned,raidkm2@10,raidkm2-csum@10,dcl2,dcl2-csum --degraded
+--rebuild --rebuild-load=seqread`.  The md-kmec pinned here has the same kernel
+and mdadm code; its later commits change tests and documentation only.
 
 | | tuned stock | raidkm rotating | raidkm declustered | best vs tuned stock |
 |---|---|---|---|---|
-| Random 4K write, IOPS | 118,190 | 121,449 | 127,276 | **1.08×** |
-| 70/30 4K, 16 jobs, IOPS | 263,820 | 260,341 | 280,075 | **1.06×** |
-| OLTP 70/30 16K, IOPS | 79,736 | 79,257 | 93,044 | **1.17×** |
-| Sequential 1 MiB write, MiB/s | 2,721 | 2,758 | 2,917 | **1.07×** |
-| Sequential 1 MiB read, MiB/s | 5,329 | 5,458 | 5,815 | **1.09×** |
-| Degraded sequential 1 MiB read, MiB/s | 4,561 | 4,981 | 5,591 | **1.23×** |
-| Degraded random 4K read, IOPS | 176,087 | 254,272 | 289,080 | **1.64×** |
-| Rebuild, idle array, MiB/s | 370 | 384 | 610 | **1.65×** |
-| Rebuild under a sequential read, MiB/s | 324 | 239 | 335 | **1.03×** |
-| … and the foreground read, MiB/s | 1,247 | 3,400 | 2,740 | |
+| Random 4K write, IOPS | 118,451 | 140,049 | 149,559 | **1.26×** |
+| 70/30 4K, 16 jobs, IOPS | 274,251 | 291,294 | 305,125 | **1.11×** |
+| OLTP 70/30 16K, IOPS | 95,251 | 99,888 | 117,697 | **1.24×** |
+| Sequential 1 MiB write, MiB/s | 2,667 | 2,748 | 2,917 | **1.09×** |
+| Sequential 1 MiB read, MiB/s | 5,981 | 5,903 | 6,548 | **1.09×** |
+| Degraded sequential 1 MiB read, MiB/s | 4,893 | 5,423 | 6,203 | **1.27×** |
+| Degraded random 4K read, IOPS | 173,689 | 268,993 | 297,907 | **1.72×** |
+| Rebuild, idle array, MiB/s | 370 | 384 | 701 | **1.89×** |
+| Rebuild under a sequential read, MiB/s | 316 | 266 | 432 | **1.37×** |
+| … and the foreground read, MiB/s | 1,640 | 3,536 | 2,756 | |
 
 - **Every item:** the better layout is at least tuned stock on all of them,
   both rebuild items included.
-- **Rotating** matches tuned stock on a healthy array (0.99–1.03×), leads it
-  1.09–1.44× degraded, and rebuilds an idle array at 1.04× on 0.7× the cores;
-  under a foreground read it serves 2.7× tuned stock's read and rebuilds at
-  0.74× its rate.
-- **Declustered** leads on every item, 1.03–1.65×.
+- **Rotating** leads tuned stock on random writes (1.05–1.18×, most of it from
+  `rk_batch_flush`), matches it on sequential I/O (0.99–1.03×), leads it
+  1.11–1.55× degraded, and rebuilds an idle array at 1.04× on 0.6 busy cores
+  against 4.0; under a foreground read it serves 2.2× tuned stock's read and
+  rebuilds at 0.84× its rate.
+- **Declustered** leads on every item, 1.09–1.89×.
 
 **With `--checksum=crc32c`**, raidkm verifies every block it reads and tuned
-stock verifies none.  This is a separate run of five arms — tuned stock, both
-layouts without checksums and both with them — on a second instance of the same
-type, with md-kmec `8c9a6d3` plus its first two checksum CPU fixes (row CRCs
-computed outside the CRC cache's lock; raidkm's own `crc32c` transform, since
-RHEL's built-in libcrc32c stays on the generic CRC), so as above, declustered
-population ran on the row engine and both preread guards were on by default.
-The md-kmec pinned here carries one more checksum fix since (row CRC
-lookups first, so only blocks with a stored CRC are CRC'd), which these
-numbers predate and which only removes work, plus fixes to the benchmark
-tool's error handling for `-csum` arms (a member it cannot size, an mdadm
-without `--checksum`) that landed after this run and do not change how
-the arms are built, fast decode, which on CPUs without GFNI speeds raidkm's
-degraded reads and declustered population and cuts its rotating rebuild CPU
-(this instance was a Cascade Lake without GFNI too, so the same holds as
-above), and an ISA-L path for declustered groups of width 3 at m=2, which this
-run does not use either.  Every ratio below is against *this* run's tuned
-stock, so compare its columns with each other, not with the table above: an
-instance of the same type is not the same machine.  Same capacity-equalised
-arms, members and options as above: `tools/raidkm-ab-benchmark.sh
---arms=raid6@10+tuned,raidkm2@10,raidkm2-csum@10,dcl2,dcl2-csum --degraded
---rebuild --rebuild-load=seqread`.
+stock verifies none.  The `-csum` arms of the same run, against the same tuned
+stock:
 
 | | rotating | rotating + csum | declustered | declustered + csum |
 |---|---|---|---|---|
-| Random 4K write | 0.99× | 0.96× | **1.06×** | **1.01×** |
-| 70/30 4K, 16 jobs | **1.00×** | 0.97× | **1.06×** | **1.02×** |
-| OLTP 70/30 16K | 0.97× | 0.97× | **1.13×** | **1.14×** |
-| Sequential 1 MiB write | **1.00×** | **1.00×** | **1.00×** | **1.00×** |
-| Sequential 1 MiB read | 0.98× | **1.00×** | **1.09×** | **1.08×** |
-| Degraded sequential read | **1.09×** | **1.10×** | **1.21×** | **1.23×** |
-| Degraded random 4K read | **1.45×** | **1.45×** | **1.66×** | **1.65×** |
-| Rebuild, idle array | **1.04×** | **1.04×** | **1.75×** | **1.74×** |
-| Rebuild under a read | 0.78× at 2.57× the read | 0.78× at 2.59× | **1.12×** at 2.14× | **1.07×** at 2.27× |
+| Random 4K write | **1.18×** | **1.17×** | **1.26×** | **1.25×** |
+| 70/30 4K, 16 jobs | **1.06×** | **1.05×** | **1.11×** | **1.10×** |
+| OLTP 70/30 16K | **1.05×** | **1.06×** | **1.24×** | **1.24×** |
+| Sequential 1 MiB write | **1.03×** | **1.01×** | **1.09×** | **1.09×** |
+| Sequential 1 MiB read | 0.99× | **1.00×** | **1.09×** | **1.10×** |
+| Degraded sequential read | **1.11×** | **1.11×** | **1.27×** | **1.27×** |
+| Degraded random 4K read | **1.55×** | **1.54×** | **1.72×** | **1.70×** |
+| Rebuild, idle array | **1.04×** | **1.04×** | **1.89×** | **1.89×** |
+| Rebuild under a read | 0.84× at 2.16× the read | 0.83× at 2.19× | **1.37×** at 1.68× | **1.12×** at 2.05× |
 
-Within this run, checksums cost at most 5% of each layout's throughput and
-rebuild rate — several items land inside noise either way — on up to one core
-more; with them on, declustered still clears tuned stock on every item.
+Checksums cost each layout at most 2% of its own throughput and idle rebuild
+rate — most items land inside noise — on up to 1.4 cores more; with them on,
+declustered still clears tuned stock on every item.  Its rebuild under a read
+drops to 0.82 of the rate without checksums while its reader gets 1.22× more, a
+different split of the drives (reader plus rebuild 3,720 against 3,188 MiB/s).
 Every workload, p99 latency, busy cores and the per-round runs, in
-`md-kmec/README.md`: [without checksums](../md-kmec/README.md#current-release-vs-tuned-stock-both-layouts-2026-11-13),
-[with them](../md-kmec/README.md#with---checksum-against-tuned-stock-2026-11-13).
+`md-kmec/README.md`: [without checksums](../md-kmec/README.md#current-release-vs-tuned-stock-both-layouts-2026-11-28),
+[with them](../md-kmec/README.md#with---checksum-against-tuned-stock-2026-11-28).
 
 ### Declustered rebuild (wide pools)
 
@@ -530,8 +512,8 @@ The rebuild win comes from `--layout=declustered`, and its I/O spread grows with
 the pool: a narrow `k+m` stripe is scattered over the whole disk pool with a
 **distributed spare**, so a failed member is reconstructed across *every*
 survivor at once instead of funnelling through one replacement, and the array
-is never fully degraded during it.  In the 2026-11-13 run above, a 12-disk
-declustered pool rebuilt 1.65× faster than tuned stock when idle; no wider pool
+is never fully degraded during it.  In the 2026-11-28 run above, a 12-disk
+declustered pool rebuilt 1.89× faster than tuned stock when idle; no wider pool
 has been timed against the current release.  The gain follows from *where the
 rebuild I/O lands*: a classic rebuild funnels every reconstructed byte onto the
 one spare, while declustered spreads it across the pool.  Per-disk I/O counters
