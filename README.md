@@ -225,6 +225,11 @@ testing.  An array created with PPL by an earlier module assembles with
 2026-11-19) makes that dirty degraded start safe instead of refused: each row
 is checked against every surviving parity before its first use, and the blocks
 a half-written stripe cannot rebuild read as errors instead of wrong data.
+It takes at most half of m missing members (one at m=2 or 3), or any number up
+to m with a current intent log (below).  Releases up to 2026-11-30 had wrong-data
+holes there, fixed 2026-12-01: they also started m >= 3 with more than half of m
+missing, where some torn stripes cannot be told; at any m they could rebuild
+another member's unreadable block from a torn stripe.
 `--lost-list=stash` puts those stripes right from a stash written before the
 data; `--lost-list=stash-meta` does it for metadata writes and for partial
 writes into rows that hold metadata (the metadata-row map), at no measurable
@@ -238,14 +243,17 @@ With every parity member missing at a dirty start (two dark racks on 8+2) the
 lost list has no parity left to check rows with and refuses the start.  The
 **intent log** (`--intent-log=<devices>`, experimental, 2026-11-30, needs
 `--lost-list`) makes that start possible: every write and discard logs its
-array range on 1-4 small devices before it reaches the members, and the start
-lists and settles only the logged stripes.  mdadm names the devices at every
-start (`--intent-log`, or `intent-log=` on the mdadm.conf ARRAY line,
-incremental assembly included); any one device that was current suffices, and
-an existing array takes it with `--assemble --update=intent-log`.  Write
-records (`--lost-list=stash+rec` / `stash-meta+rec`, opt-in) do the same
-without separate devices: every write leaves a stash record on the members, at
-a higher write cost.  Both are in the field manual.
+array range on up to 17 small devices (m + 1 recommended, so that one is left
+after any m losses) before it reaches the members, and the start lists and
+settles only the logged stripes.  The 2026-11-30 release had wrong-data holes
+in the log's recovery and when a member was re-added, fixed 2026-12-01.  mdadm
+names the devices at every start (`--intent-log`, or `intent-log=` on the
+mdadm.conf ARRAY line, incremental assembly included); any one device that was
+current suffices, and an existing array takes it with
+`--assemble --update=intent-log`.  Write records (`--lost-list=stash+rec` /
+`stash-meta+rec`, opt-in) do the same without separate devices: every write
+leaves a stash record on the members, at a higher write cost.  Both are in the
+field manual.
 
 ### Performance defaults you get for free
 
@@ -560,9 +568,9 @@ from-tree mdadm:
 | `raidkm-test-fast-decode.sh` | fast decode (`fast_decode=1`, so it runs on GFNI hosts too) — which path each degraded read, rebuild and declustered population took (XOR, `gen_syndrome` or GF table), asserted from the `decode_xor` / `decode_syndrome` / `decode_gf` counters, with the data and a clean scrub checked; m=2 to m=4, rotating, parity-last and declustered, including a declustered group of width 3 (k=1, m=2) |
 | `raidkm-test-journal.sh` | md write journal (`--write-journal`) — every member and the journal on dm-linear, a power cut (all switched to dm-flakey `drop_writes` at once) after acknowledged partial-stripe writes, then reassembly replays the journal: m=2 rotating (write-through and write-back) and parity-last (write-through), data identical and mismatch_cnt 0; m=3 and m=4 refused. The declustered refusal is checked by `raidkm-test-declustered-create.sh` (cases 6-7, `full` tier) |
 | `raidkm-test-ppl-refused.sh` | PPL (`--consistency-policy=ppl`) refused on raidkm: create and plain assemble refused, `mdadm --assemble --update=no-ppl` brings the members back with data intact and a bitmap can be added, a runtime `consistency_policy` switch to ppl fails |
-| `raidkm-test-lost.sh` | `--lost-list`: dirty degraded starts against the power-cut oracle (no wrong block, read errors == list count), restart, overwrite, read-only, a returning member's blocks restored, refusals |
+| `raidkm-test-lost.sh` | `--lost-list`: dirty degraded starts against the power-cut oracle (no wrong block, read errors == list count), restart, overwrite, read-only, a returning member's blocks restored, refusals; m=3 past half of m, a tear one parity cannot see, a read error in a torn stripe |
 | `raidkm-test-stash.sh` | `--lost-list=stash` / `=stash-meta` (and `+rec`, write records: S16-S24): every single member missing (0 wrong blocks, fewer read errors than the same image without the stash), read-only, m=3, a crash while already degraded, the metadata-row map (seed, decision, restart, union, ext4, a large map), refusals |
-| `raidkm-test-intent-log.sh` | smoke tier. `--intent-log`: create, a crash image without two members and without the log refused, the same image started as at boot (mdadm -I, -IRs, the log device only on the ARRAY line, one of three) with 0 wrong blocks, the read-write switch, `--update=intent-log`, a foreign device left out |
+| `raidkm-test-intent-log.sh` | smoke tier. `--intent-log`: create, a crash image without two members and without the log refused, the same image started as at boot (mdadm -I, -IRs, the log device only on the ARRAY line, one of three) with 0 wrong blocks, the read-write switch, `--update=intent-log`, a foreign device left out; m=3, 17 devices, every device failing |
 | `raidkm-test-stash-fs.sh` | ext4 on `=stash-meta` and `=stash`, crash under a mixed file load, every member missing in turn: always mounts, e2fsck finds no wrong data (`quick` tier) |
 | `raidkm-stash-seed.sh` | stash-meta: mark what mkfs wrote (superblocks, GDT, bitmaps, inode tables, journal, root, lost+found) in the metadata-row map; run once after the format |
 | `raidkm-test-faultinject.sh`, `raidkm-test-xfstests.sh`, `raidkm-test-mdadm-suite.sh` | nightly tier — the kernel's own fault injection (member I/O errors, allocation failures, I/O timeouts) under fsx/fsstress on ext4; xfstests on ext4 over raidkm healthy and degraded (`XFSTESTS_DIR`); mdadm's own raid6 tests adapted to raidkm (stops every array and detaches every loop device) |
