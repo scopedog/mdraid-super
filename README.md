@@ -233,7 +233,14 @@ another member's unreadable block from a torn stripe.
 `--lost-list=stash` puts those stripes right from a stash written before the
 data; `--lost-list=stash-meta` does it for metadata writes and for partial
 writes into rows that hold metadata (the metadata-row map), at no measurable
-cost on file data.  See the field manual (`docs/raidkm-field-manual.md`).
+cost on file data; on ext4 with an fsync after each small write it runs at
+0.62-0.79 of stock, as the journal lies in rows that hold metadata.  Releases
+up to 2026-12-01 had two wrong-data holes in the stash, fixed 2026-12-03: a
+stash record solved at a second dirty start took off the list a block the
+first one had listed, and on members with a volatile write cache an
+acknowledged write without a record, followed by a stashed write to the same
+stripe, was solved with the lost old column.  See the field manual
+(`docs/raidkm-field-manual.md`).
 The bitmap meant above is the classic one: the lockless bitmap (llbitmap,
 which the RHEL 10.3 and Ubuntu 26.04 md cores can build) is refused at start
 (`RUN_ARRAY` `EINVAL`, 2026-11-19), since it skips the resync of never-written
@@ -312,7 +319,9 @@ target from the running kernel (see *OS auto-detection* below).
 
 ### Prerequisites
 
-**RHEL / CentOS Stream 10** (builds the full `kernel/` md fork):
+**RHEL / Rocky Linux 10.3** (kernel `6.12.0-264.x.el10_3`; builds the full
+`kernel/` md fork, which carries the 10.3 md core since 2026-12-07; for a
+10.2 kernel use an earlier release):
 
 ```sh
 sudo dnf install kernel-devel-$(uname -r) gcc make elfutils-libelf-devel openssl dwarves
@@ -569,7 +578,7 @@ from-tree mdadm:
 | `raidkm-test-journal.sh` | md write journal (`--write-journal`) — every member and the journal on dm-linear, a power cut (all switched to dm-flakey `drop_writes` at once) after acknowledged partial-stripe writes, then reassembly replays the journal: m=2 rotating (write-through and write-back) and parity-last (write-through), data identical and mismatch_cnt 0; m=3 and m=4 refused. The declustered refusal is checked by `raidkm-test-declustered-create.sh` (cases 6-7, `full` tier) |
 | `raidkm-test-ppl-refused.sh` | PPL (`--consistency-policy=ppl`) refused on raidkm: create and plain assemble refused, `mdadm --assemble --update=no-ppl` brings the members back with data intact and a bitmap can be added, a runtime `consistency_policy` switch to ppl fails |
 | `raidkm-test-lost.sh` | `--lost-list`: dirty degraded starts against the power-cut oracle (no wrong block, read errors == list count), restart, overwrite, read-only, a returning member's blocks restored, refusals; m=3 past half of m, a tear one parity cannot see, a read error in a torn stripe |
-| `raidkm-test-stash.sh` | `--lost-list=stash` / `=stash-meta` (and `+rec`, write records: S16-S24): every single member missing (0 wrong blocks, fewer read errors than the same image without the stash), read-only, m=3, a crash while already degraded, the metadata-row map (seed, decision, restart, union, ext4, a large map), refusals |
+| `raidkm-test-stash.sh` | `--lost-list=stash` / `=stash-meta` (and `+rec`, write records: S16-S24; S25-S26 the 2026-12-03 holes, opt-in `LT_ONLY=h2`): every single member missing (0 wrong blocks, fewer read errors than the same image without the stash), read-only, m=3, a crash while already degraded, the metadata-row map (seed, decision, restart, union, ext4, a large map), refusals |
 | `raidkm-test-intent-log.sh` | smoke tier. `--intent-log`: create, a crash image without two members and without the log refused, the same image started as at boot (mdadm -I, -IRs, the log device only on the ARRAY line, one of three) with 0 wrong blocks, the read-write switch, `--update=intent-log`, a foreign device left out; m=3, 17 devices, every device failing |
 | `raidkm-test-stash-fs.sh` | ext4 on `=stash-meta` and `=stash`, crash under a mixed file load, every member missing in turn: always mounts, e2fsck finds no wrong data (`quick` tier) |
 | `raidkm-stash-seed.sh` | stash-meta: mark what mkfs wrote (superblocks, GDT, bitmaps, inode tables, journal, root, lost+found) in the metadata-row map; run once after the format |
