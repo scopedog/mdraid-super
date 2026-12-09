@@ -266,14 +266,20 @@ field manual.
 
 Worker groups are **auto-enabled** (total threads default to `nproc/2`, spread
 one group per NUMA node) and zero-copy full-stripe writes (`skip_copy`) default
-**on** — stock md ships both off.  On a healthy array, stock md with the same
+**on** — stock md ships both off.  The stripe cache starts at 4096 heads
+and grows 64 at a time while requests wait for one, within a 256 MiB budget
+per array; stock md grows its cache one head at a time and only when its
+thread goes idle, so small random writes at a high queue depth pile up
+waiting (64 KiB at 8 × QD64 on brd 4+2: 26k IOPS on 11 cores, stock set to 4096 22.4k,
+the old 1024-head raidkm cache 9k on 41).  On a healthy array, stock md with the same
 knobs set by hand keeps up with raidkm rotating on sequential I/O.  raidkm's
 own gains are random writes (`rk_batch_flush`, on by default on flash: 1.18×
 rotating), degraded reads, the foreground throughput it keeps while rebuilding,
 and — declustered — the rebuild rate (1.89× idle) and, from working the two
 drives the others leave idle, a healthy-array lead of up to 1.26× (see
 *Performance*).
-Tunables: `worker_thread_cnt` / `group_thread_cnt`, `stripe_cache_size`, and the
+Tunables: `worker_thread_cnt` / `group_thread_cnt`, `stripe_cache_size` (writing it
+by hand turns the cache's growth off), and the
 `raidkm_csum_cache_pages` module parameter; the deployment checklist (pick `k`
 so `k × chunk` is a power of two, keep the filesystem journal off the array,
 align the partition to a row) is in
@@ -486,8 +492,11 @@ its auto default sets it on all-NVMe members — preconditioned to steady state,
 a discarded warm-up pass, 2 ABBA rounds.  One run of five arms gives this table
 and the `--checksum` one below: `tools/raidkm-ab-benchmark.sh
 --arms=raid6@10+tuned,raidkm2@10,raidkm2-csum@10,dcl2,dcl2-csum --degraded
---rebuild --rebuild-load=seqread`.  The md-kmec pinned here has the same kernel
-and mdadm code; its later commits change tests and documentation only.
+--rebuild --rebuild-load=seqread`.  The md-kmec pinned here is later: since
+`c0d4d76` it has a stripe hash bucket per head, row resync by default
+(`e26db83`) and an auto-sized stripe cache that starts at 4096 heads and
+grows 64 heads at a time while requests wait, within a 256 MiB budget
+(`386b2d2` and `40e42a7`, was 1024); these numbers predate them.
 
 | | tuned stock | raidkm rotating | raidkm declustered | best vs tuned stock |
 |---|---|---|---|---|
@@ -573,7 +582,7 @@ from-tree mdadm:
 | `raidkm-test-degraded.sh`, `raidkm-test-replace.sh` | degraded reads, failed-leg replace |
 | `raidkm-test-selfheal.sh` | checksum-driven self-healing — reconstruct silent corruption from parity, to m=8 (`NATIVE=1` = built-in checksums; default stacks `dm-integrity`, needs `integritysetup`) |
 | `raidkm-test-csum-thrash.sh` | native-checksum region-cache eviction round-trip (no false mismatch / no lost CRC under cache pressure; `NATIVE=1`) |
-| `raidkm-test-ci.sh` | CI entry point — `--tier=smoke` (functional/degraded; the row layer: degraded read, native checksum, rebuild under load, replace, wide rows, full-row writes, resync/check/repair through `rk_row_sync`; declustered population and degraded; scrub with bad blocks, trust-disk, the tunables; the row state map and native snapshots: `rowmap`, `snap`, `snap-persist`; the fast decode paths, `fast-decode`; the md write journal's power-cut replay and its m>2 refusal, `journal`; the PPL refusal, `ppl-refused`; dirty degraded starts with the lost list and with the stash, `lost` and `stash`; with every parity member missing, through mdadm's `--intent-log` (boot path included), `intent-log`; 24 suites — the journal's and PPL's declustered refusal is in `declustered-create`, which runs in `full`; the whole CI job took ~24 min, setup included, at 19 suites, the two added on 2026-11-16 take ~33 s together on brd, `lost` + `stash` (2026-11-23) add ~20 min, and `intent-log` with the write-record cases of `stash` (2026-11-30) ~10 min more), `quick` (adds the stripe-path rebuild and `stash-fs`, the ext4 and XFS crash test on the stash modes), `full` (`--allow-stop-all`, disposable hosts only), `nightly` (quick + the three independent-tool suites below; debug kernel, `--allow-stop-all`); a suite whose kernel or host lacks what it needs — or whose device count the rig cannot meet — reports `skip` with the reason, and a single check whose premise the hardware denies (a sub-block read on a 4 KiB-logical member) is counted as skipped rather than failed, with the count in the suite's note; a tier in which *every* suite skipped fails, so a mis-specified rig cannot pass by testing nothing; one exit status, `summary.txt`, JUnit `results.xml`, per suite `<suite>.log`, `<suite>.dmesg` (its whole kernel log) and `<suite>.tail.dmesg` (what the suite did not clear itself, the log the verdict scans), and each real member's size and block sizes in `env.txt`; refuses a host with other active md arrays. |
+| `raidkm-test-ci.sh` | CI entry point — `--tier=smoke` (functional/degraded; the row layer: degraded read, native checksum, rebuild under load, replace, wide rows, full-row writes, resync/check/repair through `rk_row_sync`; declustered population and degraded; scrub with bad blocks, trust-disk, the tunables; the stripe cache's growth (`cache-grow`); the row state map and native snapshots: `rowmap`, `snap`, `snap-persist`; the fast decode paths, `fast-decode`; the md write journal's power-cut replay and its m>2 refusal, `journal`; the PPL refusal, `ppl-refused`; dirty degraded starts with the lost list and with the stash, `lost` and `stash`; with every parity member missing, through mdadm's `--intent-log` (boot path included), `intent-log`; 25 suites — the journal's and PPL's declustered refusal is in `declustered-create`, which runs in `full`; the whole CI job took ~24 min, setup included, at 19 suites, the two added on 2026-11-16 take ~33 s together on brd, `lost` + `stash` (2026-11-23) add ~20 min, and `intent-log` with the write-record cases of `stash` (2026-11-30) ~10 min more, and `cache-grow` (2026-12-09) ~40 s), `quick` (adds the stripe-path rebuild and `stash-fs`, the ext4 and XFS crash test on the stash modes), `full` (`--allow-stop-all`, disposable hosts only), `nightly` (quick + the three independent-tool suites below; debug kernel, `--allow-stop-all`); a suite whose kernel or host lacks what it needs — or whose device count the rig cannot meet — reports `skip` with the reason, and a single check whose premise the hardware denies (a sub-block read on a 4 KiB-logical member) is counted as skipped rather than failed, with the count in the suite's note; a tier in which *every* suite skipped fails, so a mis-specified rig cannot pass by testing nothing; one exit status, `summary.txt`, JUnit `results.xml`, per suite `<suite>.log`, `<suite>.dmesg` (its whole kernel log) and `<suite>.tail.dmesg` (what the suite did not clear itself, the log the verdict scans), and each real member's size and block sizes in `env.txt`; refuses a host with other active md arrays. |
 | `raidkm-test-fast-decode.sh` | fast decode (`fast_decode=1`, so it runs on GFNI hosts too) — which path each degraded read, rebuild and declustered population took (XOR, `gen_syndrome` or GF table), asserted from the `decode_xor` / `decode_syndrome` / `decode_gf` counters, with the data and a clean scrub checked; m=2 to m=4, rotating, parity-last and declustered, including a declustered group of width 3 (k=1, m=2) |
 | `raidkm-test-journal.sh` | md write journal (`--write-journal`) — every member and the journal on dm-linear, a power cut (all switched to dm-flakey `drop_writes` at once) after acknowledged partial-stripe writes, then reassembly replays the journal: m=2 rotating (write-through and write-back) and parity-last (write-through), data identical and mismatch_cnt 0; m=3 and m=4 refused. The declustered refusal is checked by `raidkm-test-declustered-create.sh` (cases 6-7, `full` tier) |
 | `raidkm-test-ppl-refused.sh` | PPL (`--consistency-policy=ppl`) refused on raidkm: create and plain assemble refused, `mdadm --assemble --update=no-ppl` brings the members back with data intact and a bitmap can be added, a runtime `consistency_policy` switch to ppl fails |
@@ -586,6 +595,7 @@ from-tree mdadm:
 | `raidkm-test-row-dread-wide.sh`, `raidkm-test-row-csum.sh` | row layer — a degraded span read once per row (unaligned spans, two failures, races, declustered), and native checksum verified and published through the row paths (poisoned survivors must be refused) |
 | `raidkm-test-declustered-*.sh` | declustered parity — map/create, populate (rebuild into distributed spare), rebalance (copy-from-spare), sequential multi-assignment, auto-arm, the write journal and PPL refused on a pool (`-create` cases 6-7), native-checksum composition (`-csum`, incl. copy CRC migration), dm-flakey crash matrices, and the row layer across spare-assignment transitions (off while POPULATING/COPYING, live while steady and degraded, data intact across a rebalance) |
 | `raidkm-test-grow*.sh`, `raidkm-test-reshape-*.sh` | grow/reshape (data + parity) |
+| `raidkm-test-cache-grow.sh` | smoke tier. The auto-sized stripe cache (`default_stripe_cache_size=-1`): a new array starts within its limit, 64 KiB random writes at 8 × QD64 grow it in batches and not past the limit (`rk_stripe_cache_max`), the data verifies (fio crc32c, check clean), `drop_caches` gives the growth back to `stripe_cache_size`, a size written by hand turns the batch growth off and a refused one changes nothing, a check through the stripe cache does not grow it, stop right after growth is clean |
 | `raidkm-test-rowmap.sh` | the row state map — rows unwritten / needs sync / written, persistence, rebuild and resync skipping, the bitmap coming clean, a dirty degraded start refused |
 | `raidkm-test-snap.sh`, `raidkm-test-snap-persist.sh` | native snapshots — content across a chain and destroys, a snapshot of a mounted ext4 under load, the copy paths' corner cases, a listing past one page; persistence across stop, journal replay, ring wraps, degraded and rebuilt members, damaged metadata copies, a full reserve |
 | `raidkm-test-soak.sh`, `raidkm-test-crash.sh` | soak and crash-consistency |
