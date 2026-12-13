@@ -271,7 +271,15 @@ and grows 64 at a time while requests wait for one, within a 256 MiB budget
 per array; stock md grows its cache one head at a time and only when its
 thread goes idle, so small random writes at a high queue depth pile up
 waiting (64 KiB at 8 × QD64 on brd 4+2: 26k IOPS on 11 cores, stock set to 4096 22.4k,
-the old 1024-head raidkm cache 9k on 41).  On a healthy array, stock md with the same
+the old 1024-head raidkm cache 9k on 41).  The workers take and release
+stripes through per-worker lanes, each with its own lock, instead of md's one
+array-wide `device_lock`, so many workers no longer queue on each other (16 KiB
+random writes on brd 4+2 at 24 workers: 1.65-1.87× the single lock; below 8
+workers per group they keep stock md's one-hold-per-batch loop).  A whole-row
+write that finds every row context busy waits its turn rather than going
+through the stripe cache, and the row path keeps about 8 MiB queued per member,
+which bounds the sequential-write tail (8+2 NVMe, 4 MiB writes: p99 0.18 s,
+was 1.9 s, same bandwidth).  On a healthy array, stock md with the same
 knobs set by hand keeps up with raidkm rotating on sequential I/O.  raidkm's
 own gains are random writes (`rk_batch_flush`, on by default on flash: 1.18×
 rotating), degraded reads, the foreground throughput it keeps while rebuilding,
@@ -496,7 +504,9 @@ and the `--checksum` one below: `tools/raidkm-ab-benchmark.sh
 `c0d4d76` it has a stripe hash bucket per head, row resync by default
 (`e26db83`) and an auto-sized stripe cache that starts at 4096 heads and
 grows 64 heads at a time while requests wait, within a 256 MiB budget
-(`386b2d2` and `40e42a7`, was 1024); these numbers predate them.
+(`386b2d2` and `40e42a7`, was 1024), stripe lanes and in-order row-write
+waits with a shallower auto `rk_row_write_depth` (`84293f2`, `d0968bc`); these numbers
+predate them.
 
 | | tuned stock | raidkm rotating | raidkm declustered | best vs tuned stock |
 |---|---|---|---|---|
