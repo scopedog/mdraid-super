@@ -305,10 +305,12 @@ and auto-repair).  Reshape is mdadm-only — the dm/LVM path is gated off for it
 
 ### Portability and assurance
 
-One source tree builds against **RHEL 10** (forked builtin md core), **RHEL 9**
-(distro `md_mod`, vendored 5.14 headers) and **mainline/Debian**, selected
-automatically, with a build-time `struct mddev` BTF/ABI guard so a mismatched
-header set fails loudly instead of corrupting at runtime.  The stack is gated on
+One source tree builds against **RHEL 10.3** (forked builtin md core), **RHEL
+10.2** (vendored 10.2 md headers), **RHEL 9** (distro `md_mod`, vendored 5.14
+headers) and **mainline/Debian**, selected automatically, with a build-time
+BTF/ABI guard (`struct mddev`, and on RHEL 10 the `struct bitmap_operations`
+slot raidkm calls) so a mismatched header set fails loudly instead of
+corrupting at runtime.  The stack is gated on
 real NVMe under **KASAN + lockdep** (zero splats) as well as on ramdisks, with
 dedicated power-loss and torn-write crash matrices (dm-flakey plus a fault-inject
 build) for every reshape, population and rebalance path.
@@ -337,8 +339,9 @@ target from the running kernel (see *OS auto-detection* below).
 ### Prerequisites
 
 **RHEL / Rocky Linux 10.3** (kernel `6.12.0-264.x.el10_3`; builds the full
-`kernel/` md fork, which carries the 10.3 md core since 2026-12-07; for a
-10.2 kernel use an earlier release):
+`kernel/` md fork, which carries the 10.3 md core since 2026-12-07; a 10.2
+kernel, `6.12.0-211.x.el10_2`, builds only `kernel/isa-l` from the fork and
+raidkm against its own vendored 10.2 md headers, `TARGET=rhel102`):
 
 ```sh
 sudo dnf install kernel-devel-$(uname -r) gcc make elfutils-libelf-devel openssl dwarves
@@ -358,7 +361,8 @@ sudo apt-get install build-essential linux-headers-$(uname -r) dwarves
 ```
 
 (`mdadm` builds with `-DNO_LIBUDEV`, so no `libudev-dev` is needed. `dwarves`
-provides `pahole` for the build-time `struct mddev` ABI check; if absent, the
+provides `pahole` for the build-time ABI check (`struct mddev`, and on RHEL 10
+`struct bitmap_operations`); if absent, the
 check is skipped with a warning and the build continues.)
 
 ## Build details
@@ -366,12 +370,17 @@ check is skipped with a warning and the build continues.)
 - **OS auto-detection.** `make` picks the target from the kernel release and
   passes it down to `md-kmec`, so the two cannot disagree (both use
   `md-kmec/tools/detect-target.sh`).  Override with
-  `make TARGET=rhel10|rhel9|rhel98|ubuntu2604|vanilla` — useful when `KDIR` points at a
+  `make TARGET=rhel10|rhel102|rhel9|rhel98|ubuntu2604|vanilla` — useful when `KDIR` points at a
   kernel whose release string lacks the distro suffix (a locally built debug
   kernel, say).
-  - **RHEL 10** (`.el10`): ships a forked, builtin md core, so the full
+  - **RHEL 10.3** (`.el10_3`): ships a forked, builtin md core, so the full
     `kernel/` md fork is built (`isal_lib.ko`, `raid456.ko`, …) and `md-kmec`
     compiles against it.
+  - **RHEL 10.2** (`.el10_2`, `TARGET=rhel102`): the fork is 10.3 code, so only
+    `kernel/isa-l` is built and `md-kmec` compiles against its vendored copy of
+    the 10.2 kernel's own md headers (`md-rhel102/`; 10.3 moved
+    `struct bitmap_operations`, which the ABI check pins for both).  The
+    dm-raid/LVM path is not wired up there.
   - **RHEL 9** (`.el9`): the distro's own `md_mod` provides md, so only
     `kernel/isa-l` is built; `md-kmec` compiles against its vendored headers
     for the release — `md-rhel9/` + `compat-rhel9.h` on 9.7, `md-rhel98/` +
@@ -391,18 +400,20 @@ check is skipped with a warning and the build continues.)
 
   `mdadm/` is independent userspace and builds on all of them (on gcc 15 the
   Makefile adds `-Wno-error=unterminated-string-initialization` for it).  The dm-raid/LVM
-  path is wired up for RHEL 10 (in the `kernel/` fork) and mainline
-  (`dm-raid-ko`), but **not** for RHEL 9 or Ubuntu 26.04 — `dm-raid-ko` builds
+  path is wired up for RHEL 10.3 (in the `kernel/` fork) and mainline
+  (`dm-raid-ko`), but **not** for RHEL 10.2, RHEL 9 or Ubuntu 26.04 — `dm-raid-ko` builds
   against `md-vanilla/`, which is wrong there, so it refuses to run rather
   than produce a mismatched module.
 - **Target kernel.** Module builds default to the running kernel
   (`uname -r`). Override with `make KVER=<version> KDIR=<path>`. You need the
   matching kernel headers (`kernel-devel` on RHEL, `linux-headers-$(uname -r)`
   on Debian).
-- **ABI safety.** raidkm's `struct mddev` layout is verified against the target
-  kernel's BTF at build time (`md-kmec/tools/check-mddev-abi.sh` — vmlinux BTF
-  when md is builtin/RHEL, `md_mod` BTF when it's a module/Debian), so a
-  mismatched header set fails the build loudly rather than corrupting at runtime.
+- **ABI safety.** raidkm's `struct mddev` layout, and on RHEL 10 the
+  `struct bitmap_operations` slot it calls (which separates the 10.3 and 10.2
+  headers), are verified against the target kernel's BTF at build time
+  (`md-kmec/tools/check-mddev-abi.sh` — vmlinux BTF when md is builtin/RHEL,
+  `md_mod` BTF when it's a module/Debian), so a mismatched header set fails the
+  build loudly rather than corrupting at runtime.
   (For build-against-any-installed-kernel, a DKMS package would be the next
   step — not provided here.)
 - **lvm2 is opt-in.** The `lvm2/` submodule is *not* part of the default `make`
