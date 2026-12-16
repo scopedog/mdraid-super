@@ -239,8 +239,17 @@ up to 2026-12-01 had two wrong-data holes in the stash, fixed 2026-12-03: a
 stash record solved at a second dirty start took off the list a block the
 first one had listed, and on members with a volatile write cache an
 acknowledged write without a record, followed by a stashed write to the same
-stripe, was solved with the lost old column.  See the field manual
-(`docs/raidkm-field-manual.md`).
+stripe, was solved with the lost old column.  Since 2026-12-15 `=stash`
+writes each record to m stash rings instead of m + 1: a dirty start without
+write records or an intent log takes at most m / 2 missing members (one at
+8+2), so a copy is always left.  With write records (`+rec`) or an intent
+log, where a start may miss up to m members, a degraded array, or a member
+being replaced, every record still goes to m + 1 rings with its data
+(`stash_copies_m=0` does the same everywhere).  A 1-block write on members
+without a volatile cache stashes only its record: 8+2 NVMe 4 KiB
+random writes run at 0.71-0.79 of the same array without a stash (0.60-0.75
+before), 64 KiB at 0.88 (0.75); 1 MiB writes not aligned to a row stay at
+0.68.  See the field manual (`docs/raidkm-field-manual.md`).
 The bitmap meant above is the classic one: the lockless bitmap (llbitmap,
 which the RHEL 10.3 and Ubuntu 26.04 md cores can build) is refused at start
 (`RUN_ARRAY` `EINVAL`, 2026-11-19), since it skips the resync of never-written
@@ -278,7 +287,9 @@ random writes on brd 4+2 at 24 workers: 1.65-1.87× the single lock; below 8
 workers per group they keep stock md's one-hold-per-batch loop).  A worker
 that empties its own lane helps the longest one, and 4 neighbouring stripes
 share a lane, so a small write's member I/Os merge (null_blk 4+2, 16 KiB random
-writes: 1.06-1.18×, p99 18.5 → 7.8-8.1 ms; 4 KiB p99 14.7 → 2.2 ms).  A whole-row
+writes: 1.06-1.18×, p99 18.5 → 7.8-8.1 ms; 4 KiB p99 14.7 → 2.2 ms).  While 4
+or more stripes wait on the lanes, md's own thread leaves them to the workers
+(`stripe_md_lanes_min`; 8+2 NVMe 4 KiB random writes: +4-11% under load).  A whole-row
 write that finds every row context busy waits its turn rather than going
 through the stripe cache, and the row path keeps about 8 MiB queued per member,
 which bounds the sequential-write tail (8+2 NVMe, 4 MiB writes: p99 0.18 s,
@@ -611,7 +622,7 @@ from-tree mdadm:
 | `raidkm-test-journal.sh` | md write journal (`--write-journal`) — every member and the journal on dm-linear, a power cut (all switched to dm-flakey `drop_writes` at once) after acknowledged partial-stripe writes, then reassembly replays the journal: m=2 rotating (write-through and write-back) and parity-last (write-through), data identical and mismatch_cnt 0; m=3 and m=4 refused. The declustered refusal is checked by `raidkm-test-declustered-create.sh` (cases 6-7, `full` tier) |
 | `raidkm-test-ppl-refused.sh` | PPL (`--consistency-policy=ppl`) refused on raidkm: create and plain assemble refused, `mdadm --assemble --update=no-ppl` brings the members back with data intact and a bitmap can be added, a runtime `consistency_policy` switch to ppl fails |
 | `raidkm-test-lost.sh` | `--lost-list`: dirty degraded starts against the power-cut oracle (no wrong block, read errors == list count), restart, overwrite, read-only, a returning member's blocks restored, refusals; m=3 past half of m, a tear one parity cannot see, a read error in a torn stripe |
-| `raidkm-test-stash.sh` | `--lost-list=stash` / `=stash-meta` (and `+rec`, write records: S16-S24; S25-S26 the 2026-12-03 holes, opt-in `LT_ONLY=h2`): every single member missing (0 wrong blocks, fewer read errors than the same image without the stash), read-only, m=3, a crash while already degraded, the metadata-row map (seed, decision, restart, union, ext4, a large map), refusals |
+| `raidkm-test-stash.sh` | `--lost-list=stash` / `=stash-meta` (and `+rec`, write records: S16-S24; S25-S26 the 2026-12-03 holes, opt-in `LT_ONLY=h2`; opt-in `LT_ONLY=h3`: S27-S28, records with m copies and 1-block records without data, every old/new mix of the block and both parities with each kind of member missing; `LT_ONLY=repl`: m copies held off during a hot replace; `LT_ONLY=s2f`: single-missing starts over `LT_IMAGES` crash images): every single member missing (0 wrong blocks, fewer read errors than the same image without the stash), read-only, m=3, a crash while already degraded, the metadata-row map (seed, decision, restart, union, ext4, a large map), refusals |
 | `raidkm-test-intent-log.sh` | smoke tier. `--intent-log`: create, a crash image without two members and without the log refused, the same image started as at boot (mdadm -I, -IRs, the log device only on the ARRAY line, one of three) with 0 wrong blocks, the read-write switch, `--update=intent-log`, a foreign device left out; m=3, 17 devices, every device failing |
 | `raidkm-test-stash-fs.sh` | ext4 and XFS on `=stash-meta` and `=stash`, crash under a mixed file load, every member missing in turn: always mounts, `e2fsck -fn` / `xfs_repair -n` finds no wrong data (`quick` tier) |
 | `raidkm-stash-seed.sh` | stash-meta: mark what mkfs wrote in the metadata-row map — ext4 (superblocks, GDT, bitmaps, inode tables, journal, root, lost+found) or XFS (AG headers and btree roots, log, root inode chunk); run once after the format |
