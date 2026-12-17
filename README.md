@@ -307,6 +307,18 @@ so `k × chunk` is a power of two, keep the filesystem journal off the array,
 align the partition to a row) is in
 [`md-kmec/README.md`](../md-kmec/README.md#tuning).
 
+Opt-in since 2026-12-17: a 16 KiB stripe unit (`echo 16384 >
+/sys/block/mdN/md/stripe_size`; not kept across a restart).  One stripe head
+then covers 16 KiB of each member, so md handles a quarter of the heads for a
+16 KiB write; a partial write still reads and writes only the 4 KiB range it
+covers.  4+2, chunk 64K, against the 4 KiB unit: on RAM members (md-bound)
+random writes 1.04-1.08× at 4 KiB, 1.22-1.27× at 16 KiB, 1.36-1.38× at 64 KiB,
+sequential 16 KiB 1.24×; on NVMe that the drives bound, the same IOPS at about
+half the md CPU for 16-64 KiB writes.  One stream of sequential 4 KiB writes
+stays below (0.76× NVMe, 0.89× RAM; 1.00× with four).  Refused with the lost
+list or stash, the intent log, checksums, a declustered layout, a journal or
+PPL (field manual, *Limits & gotchas*).
+
 ### Management paths
 
 `mdadm` (create / assemble / grow / shrink / convert), raw **device-mapper**
