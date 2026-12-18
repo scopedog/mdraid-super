@@ -319,9 +319,11 @@ stays below (0.76× NVMe, 0.89× RAM; 1.00× with four).  The stash
 (`--lost-list=stash` or `stash-meta`), the lost list and the intent log take it
 too: full stash at 16 KiB is 1.12-1.17× of full stash at 4 KiB on 64 KiB random
 writes and 1.04-1.09× on an unaligned 1M/64K/4K mix (8+2, chunk 128K, NVMe),
-the same on 4 KiB random writes.  Refused with write records (`+rec`), a
-separate stash device, checksums, a declustered layout, a journal or PPL
-(field manual, *Limits & gotchas*).
+the same on 4 KiB random writes.  Native checksums (`--checksum`) and
+declustered layouts take it too since 2026-12-18: the CRC region keeps one CRC
+per 4 KiB block whatever the unit, and a unit is then the unit of repair for a
+CRC mismatch, as for a read error.  Refused with write records (`+rec`), a
+separate stash device, a journal or PPL (field manual, *Limits & gotchas*).
 
 ### Management paths
 
