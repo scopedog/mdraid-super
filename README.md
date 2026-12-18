@@ -315,9 +315,13 @@ covers.  4+2, chunk 64K, against the 4 KiB unit: on RAM members (md-bound)
 random writes 1.04-1.08× at 4 KiB, 1.22-1.27× at 16 KiB, 1.36-1.38× at 64 KiB,
 sequential 16 KiB 1.24×; on NVMe that the drives bound, the same IOPS at about
 half the md CPU for 16-64 KiB writes.  One stream of sequential 4 KiB writes
-stays below (0.76× NVMe, 0.89× RAM; 1.00× with four).  Refused with the lost
-list or stash, the intent log, checksums, a declustered layout, a journal or
-PPL (field manual, *Limits & gotchas*).
+stays below (0.76× NVMe, 0.89× RAM; 1.00× with four).  The stash
+(`--lost-list=stash` or `stash-meta`), the lost list and the intent log take it
+too: full stash at 16 KiB is 1.12-1.17× of full stash at 4 KiB on 64 KiB random
+writes and 1.04-1.09× on an unaligned 1M/64K/4K mix (8+2, chunk 128K, NVMe),
+the same on 4 KiB random writes.  Refused with write records (`+rec`), a
+separate stash device, checksums, a declustered layout, a journal or PPL
+(field manual, *Limits & gotchas*).
 
 ### Management paths
 
