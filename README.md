@@ -308,7 +308,8 @@ align the partition to a row) is in
 [`md-kmec/README.md`](../md-kmec/README.md#tuning).
 
 Opt-in since 2026-12-17: a 16 KiB stripe unit (`echo 16384 >
-/sys/block/mdN/md/stripe_size`; not kept across a restart).  One stripe head
+/sys/block/mdN/md/stripe_size`; kept across assembly since 2026-12-18, in
+the superblocks).  One stripe head
 then covers 16 KiB of each member, so md handles a quarter of the heads for a
 16 KiB write; a partial write still reads and writes only the 4 KiB range it
 covers.  4+2, chunk 64K, against the 4 KiB unit: on RAM members (md-bound)
@@ -323,7 +324,9 @@ the same on 4 KiB random writes.  Native checksums (`--checksum`) and
 declustered layouts take it too since 2026-12-18: the CRC region keeps one CRC
 per 4 KiB block whatever the unit, and a unit is then the unit of repair for a
 CRC mismatch, as for a read error.  Refused with write records (`+rec`), a
-separate stash device, a journal or PPL (field manual, *Limits & gotchas*).
+separate stash device or a journal (field manual, *Limits & gotchas*).  A
+start runs its own recovery at 4 KiB and takes the kept unit after it (a
+dirty start: after the resync); a reshape needs 4 KiB (`echo 4096` first).
 
 ### Management paths
 
