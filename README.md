@@ -81,8 +81,8 @@ for each item is in [`md-kmec/README.md`](../md-kmec/README.md#status).
 - **Row rebuild.** A classic rebuild onto a spare reads each chunk from the
   survivors, decodes it once and writes it to the spare as one chunk-sized
   write, 16 rows at a time, instead of 4 KiB stripes.  On an idle array it
-  rebuilds at 1.04× stock md tuned to the same knobs on 0.15× its cores; under a
-  foreground read it serves 2.2× tuned stock's read while rebuilding at 0.84×
+  rebuilds at 1.04× stock md tuned to the same knobs on 0.12× its cores; under a
+  foreground read it serves 1.9× tuned stock's read while rebuilding at 0.90×
   its rate (see *Performance*).  How the rebuild shares a busy array is a
   choice: `rk_row_rebuild_workers` sets how many rows rebuild at once (16 by
   default; more rows buy rebuild rate with foreground IOPS where the drives have
@@ -96,8 +96,9 @@ for each item is in [`md-kmec/README.md`](../md-kmec/README.md#status).
   reconstructed across *every* survivor at once instead of funnelling into one
   replacement disk, and the array is never fully degraded while it happens.  At
   the same usable capacity as stock 8+2 on 10 of the 12 disks, a 12-disk
-  declustered pool rebuilds 1.89× faster than tuned stock when idle, and 1.37×
-  faster under a foreground read while serving 1.7× tuned stock's read.
+  declustered pool at a 16 KiB stripe unit rebuilds 2.08× faster than tuned
+  stock when idle, and 1.63× faster under a foreground read while serving 1.2×
+  tuned stock's read (2.05×, and 1.22× at 1.7× the read, at the 4 KiB default).
   Population is a raidkm-owned sync action (`rk_dcl_populate`, or automatic via
   `rk_dcl_auto=1`) with a crash-safe journaled progress mark, and supports
   **sequential multi-assignment** (up to `s` failed disks, resolved through
@@ -124,10 +125,11 @@ for each item is in [`md-kmec/README.md`](../md-kmec/README.md#status).
   dm-integrity stacking.  CRCs live in a reserved region at each member's tail
   (~0.1% of capacity) in self-checking pages, served through a bounded
   demand-paged cache; reads verify **inline in the bio completion**, including a
-  verified chunk-aligned read bypass.  In the 2026-11-28 run, turning them on
+  verified chunk-aligned read bypass.  In the 2026-12-21 run, turning them on
   cost each layout at most 2% of its own throughput and idle rebuild rate, and
-  the declustered layout *with* checksums still clears tuned stock, which
-  verifies nothing, on every item (see *Performance*).
+  the declustered layout *with* checksums still matches or beats tuned stock,
+  which verifies nothing, on every item (the sequential write ties at the
+  instance's write limit; see *Performance*).
 - **Checksum-driven self-healing.** An integrity-flagged read becomes an
   *erasure*: the block is reconstructed from parity and rewritten, on both the
   read path and the m-way scrub, with mixed data+parity corruption healed in one
@@ -295,10 +297,10 @@ through the stripe cache, and the row path keeps about 8 MiB queued per member,
 which bounds the sequential-write tail (8+2 NVMe, 4 MiB writes: p99 0.18 s,
 was 1.9 s, same bandwidth).  On a healthy array, stock md with the same
 knobs set by hand keeps up with raidkm rotating on sequential I/O.  raidkm's
-own gains are random writes (`rk_batch_flush`, on by default on flash: 1.18×
+own gains are random writes (`rk_batch_flush`, on by default on flash: 1.27×
 rotating), degraded reads, the foreground throughput it keeps while rebuilding,
-and — declustered — the rebuild rate (1.89× idle) and, from working the two
-drives the others leave idle, a healthy-array lead of up to 1.26× (see
+and — declustered — the rebuild rate (2.08× idle) and, from working the two
+drives the others leave idle, a healthy-array lead of up to 1.38× (see
 *Performance*).
 Tunables: `worker_thread_cnt` / `group_thread_cnt`, `stripe_cache_size` (writing it
 by hand turns the cache's growth off), and the
@@ -528,10 +530,10 @@ extra step.)
 
 ## Performance
 
-### Current release vs tuned stock (2026-11-28)
+### Current release vs tuned stock (2026-12-21)
 
 Stock md tuned by hand to raidkm's knobs (`group_thread_cnt=8`,
-`stripe_cache_size=1024`, `skip_copy=1`) against raidkm in both layouts, on the
+`stripe_cache_size=4096`, `skip_copy=1`) against raidkm in both layouts, on the
 same 12 disks at **the same usable capacity**: stock 8+2 on 10 members with the
 other two left idle (the capacity a pair of hot spares would hold), raidkm
 rotating 8+2 likewise, and raidkm declustered 8+2 over all 12 with two
@@ -540,66 +542,73 @@ work 10 — the point of a distributed spare).  The rebuild items fail the last
 member; the 10-member arms then wipe it and add it back, a full recovery onto a
 blank disk as onto a spare, and the declustered arm populates its spare
 columns.  GCP `n2-standard-32` (a Cascade Lake without GFNI), 12 × 16 GiB of
-local NVMe, Rocky 10 kernel `6.12.0-211.16.1.el10_2.0.1`, md-kmec `c0d4d76` at
-its shipping defaults — so with fast decode, and with `rk_batch_flush` on, as
-its auto default sets it on all-NVMe members — preconditioned to steady state,
-a discarded warm-up pass, 2 ABBA rounds.  One run of five arms gives this table
-and the `--checksum` one below: `tools/raidkm-ab-benchmark.sh
---arms=raid6@10+tuned,raidkm2@10,raidkm2-csum@10,dcl2,dcl2-csum --degraded
---rebuild --rebuild-load=seqread`.  The md-kmec pinned here is later: since
-`c0d4d76` it has a stripe hash bucket per head, row resync by default
-(`e26db83`) and an auto-sized stripe cache that starts at 4096 heads and
-grows 64 heads at a time while requests wait, within a 256 MiB budget
-(`386b2d2` and `40e42a7`, was 1024), stripe lanes and in-order row-write
-waits with a shallower auto `rk_row_write_depth` (`84293f2`, `d0968bc`), and
-lanes that help the longest one (`0c73b0b`); these numbers predate them.
+local NVMe, Rocky 10.3 kernel `6.12.0-264.25.1+2.1.el10_3_ciq`, md-kmec
+`62a155a` at its shipping defaults plus its best setting, a 16 KiB stripe unit
+(`echo 16384 > /sys/block/mdX/md/stripe_size`, kept across assembly) —
+preconditioned to steady state, a discarded warm-up pass, 2 ABBA rounds.  One
+run of nine arms gives this table and the `--checksum` one below, each raidkm
+arm at both the 4 KiB default unit and 16 KiB: `tools/raidkm-ab-benchmark.sh
+--tune=s16:stripe_size=16384
+--arms=raid6@10+tuned,raidkm2@10,raidkm2@10+s16,raidkm2-csum@10,raidkm2-csum@10+s16,dcl2,dcl2+s16,dcl2-csum,dcl2-csum+s16
+--degraded --rebuild --rebuild-load=seqread`.
 
 | | tuned stock | raidkm rotating | raidkm declustered | best vs tuned stock |
 |---|---|---|---|---|
-| Random 4K write, IOPS | 118,451 | 140,049 | 149,559 | **1.26×** |
-| 70/30 4K, 16 jobs, IOPS | 274,251 | 291,294 | 305,125 | **1.11×** |
-| OLTP 70/30 16K, IOPS | 95,251 | 99,888 | 117,697 | **1.24×** |
-| Sequential 1 MiB write, MiB/s | 2,667 | 2,748 | 2,917 | **1.09×** |
-| Sequential 1 MiB read, MiB/s | 5,981 | 5,903 | 6,548 | **1.09×** |
-| Degraded sequential 1 MiB read, MiB/s | 4,893 | 5,423 | 6,203 | **1.27×** |
-| Degraded random 4K read, IOPS | 173,689 | 268,993 | 297,907 | **1.72×** |
-| Rebuild, idle array, MiB/s | 370 | 384 | 701 | **1.89×** |
-| Rebuild under a sequential read, MiB/s | 316 | 266 | 432 | **1.37×** |
-| … and the foreground read, MiB/s | 1,640 | 3,536 | 2,756 | |
+| Random 4K write, IOPS | 139,583 | 177,116 | 192,268 | **1.38×** |
+| 70/30 4K, 16 jobs, IOPS | 316,934 | 343,454 | 369,846 | **1.17×** |
+| OLTP 70/30 16K, IOPS | 105,219 | 119,446 | 129,883 | **1.23×** |
+| Sequential 1 MiB write, MiB/s | 2,917 | 2,917 | 2,918 | **1.00×** |
+| Sequential 1 MiB read, MiB/s | 6,431 | 6,455 | 6,567 | **1.02×** |
+| Degraded sequential 1 MiB read, MiB/s | 5,119 | 5,936 | 6,516 | **1.27×** |
+| Degraded random 4K read, IOPS | 205,887 | 288,246 | 309,905 | **1.51×** |
+| Rebuild, idle array, MiB/s | 368 | 384 | 766 | **2.08×** |
+| Rebuild under a sequential read, MiB/s | 308 | 278 | 503 | **1.63×** |
+| … and the foreground read, MiB/s | 1,944 | 3,632 | 2,328 | |
 
 - **Every item:** the better layout is at least tuned stock on all of them,
-  both rebuild items included.
-- **Rotating** leads tuned stock on random writes (1.05–1.18×, most of it from
-  `rk_batch_flush`), matches it on sequential I/O (0.99–1.03×), leads it
-  1.11–1.55× degraded, and rebuilds an idle array at 1.04× on 0.6 busy cores
-  against 4.0; under a foreground read it serves 2.2× tuned stock's read and
-  rebuilds at 0.84× its rate.
-- **Declustered** leads on every item, 1.09–1.89×.
+  both rebuild items included.  Sequential writes sit at this instance's write
+  ceiling (2,917 MiB/s, cv 0.0%) on every arm, stock included, so that row
+  cannot separate them.
+- **Rotating** leads tuned stock on random writes (1.08–1.27×, most of it from
+  `rk_batch_flush`), matches it on sequential I/O (1.00×), leads it
+  1.16–1.40× degraded, and rebuilds an idle array at 1.04× on 0.4 busy cores
+  against 3.3; under a foreground read it serves 1.9× tuned stock's read and
+  rebuilds at 0.90× its rate.
+- **Declustered** leads on every item but the sequential write, 1.02–2.08×.
+- **The 16 KiB unit** changes one throughput item by more than 2%: OLTP 16K,
+  1.10× on rotating (1.03× of tuned stock at 4 KiB) and 1.03× on declustered
+  (1.20× at 4 KiB), with 16 KiB writes at the members instead of 5.6–5.7 KiB,
+  on 1.8–2.4 fewer busy cores.  The 4K items stay within 1%.  Under a
+  foreground read it shifts the declustered rebuild toward the rebuild:
+  503 MiB/s while serving 2,328, against 376 while serving 3,334 at 4 KiB
+  (1.22× tuned stock's rate at 1.71× its read) — either way both clear tuned
+  stock.
 
 **With `--checksum=crc32c`**, raidkm verifies every block it reads and tuned
-stock verifies none.  The `-csum` arms of the same run, against the same tuned
-stock:
+stock verifies none.  The `-csum` arms of the same run (16 KiB unit), against
+the same tuned stock:
 
 | | rotating | rotating + csum | declustered | declustered + csum |
 |---|---|---|---|---|
-| Random 4K write | **1.18×** | **1.17×** | **1.26×** | **1.25×** |
-| 70/30 4K, 16 jobs | **1.06×** | **1.05×** | **1.11×** | **1.10×** |
-| OLTP 70/30 16K | **1.05×** | **1.06×** | **1.24×** | **1.24×** |
-| Sequential 1 MiB write | **1.03×** | **1.01×** | **1.09×** | **1.09×** |
-| Sequential 1 MiB read | 0.99× | **1.00×** | **1.09×** | **1.10×** |
-| Degraded sequential read | **1.11×** | **1.11×** | **1.27×** | **1.27×** |
-| Degraded random 4K read | **1.55×** | **1.54×** | **1.72×** | **1.70×** |
-| Rebuild, idle array | **1.04×** | **1.04×** | **1.89×** | **1.89×** |
-| Rebuild under a read | 0.84× at 2.16× the read | 0.83× at 2.19× | **1.37×** at 1.68× | **1.12×** at 2.05× |
+| Random 4K write | **1.27×** | **1.25×** | **1.38×** | **1.36×** |
+| 70/30 4K, 16 jobs | **1.08×** | **1.07×** | **1.17×** | **1.15×** |
+| OLTP 70/30 16K | **1.14×** | **1.13×** | **1.23×** | **1.23×** |
+| Sequential 1 MiB write | **1.00×** | **1.00×** | **1.00×** | **1.00×** |
+| Sequential 1 MiB read | **1.00×** | **1.01×** | **1.02×** | **1.02×** |
+| Degraded sequential read | **1.16×** | **1.16×** | **1.27×** | **1.27×** |
+| Degraded random 4K read | **1.40×** | **1.39×** | **1.51×** | **1.52×** |
+| Rebuild, idle array | **1.04×** | **1.05×** | **2.08×** | **2.10×** |
+| Rebuild under a read | 0.90× at 1.87× the read | 0.92× at 1.83× | **1.63×** at 1.20× | **1.51×** at 1.35× |
 
-Checksums cost each layout at most 2% of its own throughput and idle rebuild
-rate — most items land inside noise — on up to 1.4 cores more; with them on,
-declustered still clears tuned stock on every item.  Its rebuild under a read
-drops to 0.82 of the rate without checksums while its reader gets 1.22× more, a
-different split of the drives (reader plus rebuild 3,720 against 3,188 MiB/s).
-Every workload, p99 latency, busy cores and the per-round runs, in
-`md-kmec/README.md`: [without checksums](../md-kmec/README.md#current-release-vs-tuned-stock-both-layouts-2026-11-28),
-[with them](../md-kmec/README.md#with---checksum-against-tuned-stock-2026-11-28).
+Checksums cost each layout at most 2% of its own throughput and nothing of its
+idle rebuild rate, on up to 0.9 cores more; with them on, declustered still
+matches or beats tuned stock on every item (the sequential write ties at the
+write limit).  Its rebuild under a read drops to 0.92 of the rate without
+checksums while its reader gets 1.12× more, a different split of the drives
+(reader plus rebuild 3,083 against 2,831 MiB/s).  Every workload, p99
+latency, busy cores and the per-round runs, in
+`md-kmec/README.md`: [without checksums](../md-kmec/README.md#current-release-vs-tuned-stock-both-layouts-2026-12-21),
+[with them](../md-kmec/README.md#with---checksum-against-tuned-stock-2026-12-21).
 
 ### Declustered rebuild (wide pools)
 
@@ -607,8 +616,8 @@ The rebuild win comes from `--layout=declustered`, and its I/O spread grows with
 the pool: a narrow `k+m` stripe is scattered over the whole disk pool with a
 **distributed spare**, so a failed member is reconstructed across *every*
 survivor at once instead of funnelling through one replacement, and the array
-is never fully degraded during it.  In the 2026-11-28 run above, a 12-disk
-declustered pool rebuilt 1.89× faster than tuned stock when idle; no wider pool
+is never fully degraded during it.  In the 2026-12-21 run above, a 12-disk
+declustered pool rebuilt 2.08× faster than tuned stock when idle; no wider pool
 has been timed against the current release.  The gain follows from *where the
 rebuild I/O lands*: a classic rebuild funnels every reconstructed byte onto the
 one spare, while declustered spreads it across the pool.  Per-disk I/O counters
