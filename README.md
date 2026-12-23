@@ -181,7 +181,15 @@ re-keyed with the data).  Freed members drop out as spares.
   write that needed a copy is acknowledged; checkpoints, and a replay at
   assemble, bring the snapshots back after a stop, crash or power cut
   (power-cut tested: every snapshot's content survives every cut, degraded
-  too).  When the reserve is full, a write that needs a copy fails with ENOSPC
+  too).  Releases up to 2026-12-21 had two separate wrong-data holes here, both
+  without an error, fixed 2026-12-22.  (1) A destroyed snapshot's rows were used
+  again and a crash came before the next checkpoint: a later rebuild could skip
+  those rows.  (2) With no destroy or rebuild needed: a crash left the last
+  journal record on one member only, the array was started and written to, and
+  after a second crash it was started without that member: writes that relied on
+  that record were gone
+  ([md-kmec README](../md-kmec/README.md#row-state-map-and-native-snapshots)).
+  When the reserve is full, a write that needs a copy fails with ENOSPC
   and the snapshots stay intact.  Opt-in: an array created without
   `--snapshots` is unchanged.  Declustered pools included (the copy unit is a
   whole declustered row, every group's data), and so are native checksums
