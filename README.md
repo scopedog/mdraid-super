@@ -190,8 +190,14 @@ re-keyed with the data).  Freed members drop out as spares.
   that record were gone
   ([md-kmec README](../md-kmec/README.md#row-state-map-and-native-snapshots)).
   When the reserve is full, a write that needs a copy fails with ENOSPC
-  and the snapshots stay intact.  Opt-in: an array created without
-  `--snapshots` is unchanged.  Declustered pools included (the copy unit is a
+  and the snapshots stay intact.  Goes with the lost list (`--lost-list`,
+  `=stash`, `=stash-meta`) when both are given at create, since 2026-12-23, over
+  members that hold no old data (as for `--lost-list` with `--row-map`, which
+  `--snapshots` implies; `--write-zeroes` and `--force`: see the lost list
+  below): a block that cannot be rebuilt reads as an error in every snapshot
+  that shares its row.  `raidkm-snap-send.py` copies a snapshot to another
+  array, whole or as what changed since an older one.  Opt-in: an array created
+  without `--snapshots` is unchanged.  Declustered pools included (the copy unit is a
   whole declustered row, every group's data), and so are native checksums
   (`--checksum`: mdadm zeroes the CRC region at create and `--add`, and the
   CRCs of trimmed rows come off it before the members get a discard).  Not
@@ -239,7 +245,14 @@ It takes at most half of m missing members (one at m=2 or 3), or any number up
 to m with a current intent log (below).  Releases up to 2026-11-30 had wrong-data
 holes there, fixed 2026-12-01: they also started m >= 3 with more than half of m
 missing, where some torn stripes cannot be told; at any m they could rebuild
-another member's unreadable block from a torn stripe.
+another member's unreadable block from a torn stripe.  With `--row-map`, releases
+up to 2026-12-22 also listed blocks nobody had written, over members that held
+old data (read errors, never wrong data).  Since 2026-12-23 a row never written
+is not checked.  In a row written in part, a block nobody wrote still cannot be
+told from a torn one over old data, so mdadm refuses such members, with
+`--snapshots` too: `--write-zeroes` zeroes them, and `--force` creates the array
+all the same, where after a crash with a member missing such blocks may read as
+errors.  `raidkm-lost-files.py` names the files the listed blocks belong to.
 `--lost-list=stash` puts those stripes right from a stash written before the
 data; `--lost-list=stash-meta` does it for metadata writes and for partial
 writes into rows that hold metadata (the metadata-row map), at no measurable
@@ -276,10 +289,14 @@ in the log's recovery and when a member was re-added, fixed 2026-12-01.  mdadm
 names the devices at every start (`--intent-log`, or `intent-log=` on the
 mdadm.conf ARRAY line, incremental assembly included); any one device that was
 current suffices, and an existing array takes it with
-`--assemble --update=intent-log`.  Write records (`--lost-list=stash+rec` /
-`stash-meta+rec`, opt-in) do the same without separate devices: every write
-leaves a stash record on the members, at a higher write cost.  Both are in the
-field manual.
+`--assemble --update=intent-log`.  The kernel holds the device names of 32
+arrays.  Until 2026-12-23 that refused the 33rd different array since the
+module was loaded (`No space left on device`); now it takes the place of the
+array that started the longest time ago, which does not need it any more, even
+while it runs.  Write records (`--lost-list=stash+rec` / `stash-meta+rec`,
+opt-in) do the same as the log without separate devices: every write leaves a
+stash record on the members, at a higher write cost.  Both are in the field
+manual.
 
 ### Performance defaults you get for free
 
@@ -645,8 +662,8 @@ create syntax, and `rk_dcl_populate` / auto-rebuild usage:
 
 `tools/` (a symlink to `md-kmec/tools/`) collects the raidkm helper and test
 scripts. After a build + `sudo make install` (or with the modules loaded), run
-them as `sudo bash tools/<script>` — set `MDADM=$(pwd)/mdadm/mdadm` to use the
-from-tree mdadm:
+them as `sudo bash tools/<script>` (the `.py` ones as `sudo tools/<script>`) — set
+`MDADM=$(pwd)/mdadm/mdadm` to use the from-tree mdadm:
 
 | Script | What it does |
 |--------|--------------|
@@ -655,7 +672,7 @@ from-tree mdadm:
 | `raidkm-test-degraded.sh`, `raidkm-test-replace.sh` | degraded reads, failed-leg replace |
 | `raidkm-test-selfheal.sh` | checksum-driven self-healing — reconstruct silent corruption from parity, to m=8 (`NATIVE=1` = built-in checksums; default stacks `dm-integrity`, needs `integritysetup`) |
 | `raidkm-test-csum-thrash.sh` | native-checksum region-cache eviction round-trip (no false mismatch / no lost CRC under cache pressure; `NATIVE=1`) |
-| `raidkm-test-ci.sh` | CI entry point — `--tier=smoke` (functional/degraded; the row layer: degraded read, native checksum, rebuild under load, replace, wide rows, full-row writes, resync/check/repair through `rk_row_sync`; declustered population and degraded; scrub with bad blocks, trust-disk, the tunables; the stripe cache's growth (`cache-grow`); the stripe lanes' balance and `stripe_lanes_shift` (`lanes`); the row state map and native snapshots: `rowmap`, `snap`, `snap-persist`; the fast decode paths, `fast-decode`; the md write journal's power-cut replay and its m>2 refusal, `journal`; the PPL refusal, `ppl-refused`; dirty degraded starts with the lost list and with the stash, `lost` and `stash`; with every parity member missing, through mdadm's `--intent-log` (boot path included), `intent-log`; 26 suites — the journal's and PPL's declustered refusal is in `declustered-create`, which runs in `full`; the whole CI job took ~24 min, setup included, at 19 suites, the two added on 2026-11-16 take ~33 s together on brd, `lost` + `stash` (2026-11-23) add ~20 min, and `intent-log` with the write-record cases of `stash` (2026-11-30) ~10 min more, `cache-grow` (2026-12-09) ~40 s, and `lanes` (2026-12-13) ~1 min), `quick` (adds the stripe-path rebuild and `stash-fs`, the ext4 and XFS crash test on the stash modes), `full` (`--allow-stop-all`, disposable hosts only), `nightly` (quick + the three independent-tool suites below; debug kernel, `--allow-stop-all`); a suite whose kernel or host lacks what it needs — or whose device count the rig cannot meet — reports `skip` with the reason, and a single check whose premise the hardware denies (a sub-block read on a 4 KiB-logical member) is counted as skipped rather than failed, with the count in the suite's note; a tier in which *every* suite skipped fails, so a mis-specified rig cannot pass by testing nothing; one exit status, `summary.txt`, JUnit `results.xml`, per suite `<suite>.log`, `<suite>.dmesg` (its whole kernel log) and `<suite>.tail.dmesg` (what the suite did not clear itself, the log the verdict scans), and each real member's size and block sizes in `env.txt`; refuses a host with other active md arrays. The Staging Build's `test_mdraid` job runs the smoke tier on the packaged modules before the Lustre sanity test |
+| `raidkm-test-ci.sh` | CI entry point — `--tier=smoke` (functional/degraded; the row layer: degraded read, native checksum, rebuild under load, replace, wide rows, full-row writes, resync/check/repair through `rk_row_sync`; declustered population and degraded; scrub with bad blocks, trust-disk, the tunables; the stripe cache's growth (`cache-grow`); the stripe lanes' balance and `stripe_lanes_shift` (`lanes`); the row state map and native snapshots: `rowmap`, `snap`, `snap-persist`; snapshots with a lost list, `lost-snap`; the two tools below, `lost-files` and `snap-send`; the fast decode paths, `fast-decode`; the md write journal's power-cut replay and its m>2 refusal, `journal`; the PPL refusal, `ppl-refused`; dirty degraded starts with the lost list and with the stash, `lost` and `stash`; with every parity member missing, through mdadm's `--intent-log` (boot path included), `intent-log`; stripe units above 4 KiB, `csum-unit` and `stripe-persist`; 31 suites — the journal's and PPL's declustered refusal is in `declustered-create`, which runs in `full`; the whole CI job took ~24 min, setup included, at 19 suites, the two added on 2026-11-16 take ~33 s together on brd, `lost` + `stash` (2026-11-23) add ~20 min, and `intent-log` with the write-record cases of `stash` (2026-11-30) ~10 min more, `cache-grow` (2026-12-09) ~40 s, `lanes` (2026-12-13) ~1 min, `csum-unit` + `stripe-persist` (2026-12-18) ~70 s, and `lost-snap` + `lost-files` + `snap-send` (2026-12-23) ~2.5 min on an 8-CPU VM), `quick` (adds the stripe-path rebuild and `stash-fs`, the ext4 and XFS crash test on the stash modes), `full` (`--allow-stop-all`, disposable hosts only), `nightly` (quick + the three independent-tool suites below; debug kernel, `--allow-stop-all`); a suite whose kernel or host lacks what it needs — or whose device count the rig cannot meet — reports `skip` with the reason, and a single check whose premise the hardware denies (a sub-block read on a 4 KiB-logical member) is counted as skipped rather than failed, with the count in the suite's note; a tier in which *every* suite skipped fails, so a mis-specified rig cannot pass by testing nothing; one exit status, `summary.txt`, JUnit `results.xml`, per suite `<suite>.log`, `<suite>.dmesg` (its whole kernel log) and `<suite>.tail.dmesg` (what the suite did not clear itself, the log the verdict scans), and each real member's size and block sizes in `env.txt`; refuses a host with other active md arrays. The Staging Build's `test_mdraid` job runs the smoke tier on the packaged modules before the Lustre sanity test |
 | `raidkm-test-fast-decode.sh` | fast decode (`fast_decode=1`, so it runs on GFNI hosts too) — which path each degraded read, rebuild and declustered population took (XOR, `gen_syndrome` or GF table), asserted from the `decode_xor` / `decode_syndrome` / `decode_gf` counters, with the data and a clean scrub checked; m=2 to m=4, rotating, parity-last and declustered, including a declustered group of width 3 (k=1, m=2) |
 | `raidkm-test-journal.sh` | md write journal (`--write-journal`) — every member and the journal on dm-linear, a power cut (all switched to dm-flakey `drop_writes` at once) after acknowledged partial-stripe writes, then reassembly replays the journal: m=2 rotating (write-through and write-back) and parity-last (write-through), data identical and mismatch_cnt 0; m=3 and m=4 refused. The declustered refusal is checked by `raidkm-test-declustered-create.sh` (cases 6-7, `full` tier) |
 | `raidkm-test-ppl-refused.sh` | PPL (`--consistency-policy=ppl`) refused on raidkm: create and plain assemble refused, `mdadm --assemble --update=no-ppl` brings the members back with data intact and a bitmap can be added, a runtime `consistency_policy` switch to ppl fails |
@@ -672,6 +689,10 @@ from-tree mdadm:
 | `raidkm-test-lanes.sh` | smoke tier. Stripe lanes: the `rk_lane_stats` format, data verified (fio crc32c, check clean) at `stripe_lanes_shift` 0, 2 and 10 and with the shift changed during the writes, fewer lanes than workers (`stripe_lanes` 3 with 8 workers), and under 16 KiB random writes at 8 × QD32 no lane left behind (in at least half the samples one lane holding over 4× the mean of the others fails); saves and restores both parameters |
 | `raidkm-test-rowmap.sh` | the row state map — rows unwritten / needs sync / written, persistence, rebuild and resync skipping, the bitmap coming clean, a dirty degraded start refused |
 | `raidkm-test-snap.sh`, `raidkm-test-snap-persist.sh` | native snapshots — content across a chain and destroys, a snapshot of a mounted ext4 under load, the copy paths' corner cases, a listing past one page; persistence across stop, journal replay, ring wraps, degraded and rebuilt members, damaged metadata copies, a full reserve |
+| `raidkm-test-csum-unit.sh`, `raidkm-test-stripe-persist.sh` | smoke tier. Native checksums at a 16 KiB stripe unit (each 4 KiB piece healed, a restart at 4 KiB); `md/stripe_size` kept across assembly (the last write wins, a member that missed it, dirty and read-only starts) |
+| `raidkm-test-lost-snap.sh` | smoke tier. `--lost-list` (plain, `=stash`, `=stash-meta`) with `--snapshots`: a power cut among copy-on-writes, unreadable blocks copied as such, restart, rebuild, a member that comes back, freed rows used again before a cut |
+| `raidkm-lost-files.py` (`raidkm-test-lost-files.sh`) | smoke tier. The files the blocks on the lost list belong to, with the damaged bytes, on ext4 or ldiskfs (a Lustre OST object: the file's FID); the array may be mounted; `--snapshot NAME` for a snapshot |
+| `raidkm-snap-send.py` (`raidkm-test-snap-send.sh`) | smoke tier. Copy a snapshot to another array, whole or as the changes since an older one (`send` / `receive`, a stream on stdout / stdin) |
 | `raidkm-test-soak.sh`, `raidkm-test-crash.sh` | soak and crash-consistency |
 | `raidkm-standard-benchmark.sh` | throughput benchmark (8 workloads incl. 1 MiB sequential and 4 KiB random read), with the request size reaching the member devices and host busy cores per workload; optional degraded phase (`--degraded-victim`), rebuild wall-clock (`--rebuild-victim`) and rebuild under a foreground load (`--rebuild-load`) |
 | `raidkm-bench-iosize.sh` | request size and merge share at the members per I/O state (healthy, degraded, rebuild, declustered populate / copy-back) on a `null_blk` rig or real devices (`--devs`), optionally with native checksum (`--checksum`) — the check for flash with a large indirection unit |
